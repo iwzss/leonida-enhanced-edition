@@ -7,7 +7,8 @@ RIOW = 0xE802C80;
 ENTRY(ri_gen)
 SECTIONS {
   /* the payload's own memory block (src/caves.map zone "own"); up to 1.9.1 at 0x8F6B9A0 in the eboot text cave */
-  . = 0xE802800;
+  /* 01.002.001 local: headroom scaling grew the code past 0x400 B; 0xE8024C0..0xE802800 was free (check_caves) */
+  . = 0xE8024C0;
   .text : { *(.text*) }
   ASSERT(. <= 0xE802C00, "radio inject cave too big (0xE802C00 = station bitmap RIBM)")
   . = 0xE7C6E80;

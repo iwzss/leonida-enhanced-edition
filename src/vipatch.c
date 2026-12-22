@@ -45,6 +45,7 @@
 #include <ps5/klog.h>
 #include "colorfilter.h"   /* before patches.h: Color filter types (PR #105, SoftCastleCode) */
 #include "label_text.h"    /* radio-wheel label match, shared with tests/test_label_text.c */
+#include "radio_stall.h"   /* Custom radio stall log (issue #12) */
 #include "patches.h"
 
 #define VERSION   "1.1.0"
@@ -1642,11 +1643,35 @@ static const uint8_t CAP_SITE_PAY[8] = { 0xe9, 0x3b, 0x05, 0x00, 0x07, 0x90, 0x9
 static const uint8_t CAP_SITE_NEW[8] = { 0xe9, 0xbb, 0x6f, 0x89, 0x0c, 0x90, 0x90, 0x90 };   /* site -> CAP_CAVE */
 static int g_rc_cap;                          /* 0 off, 1 waiting for the wheel, 2 done */
 static int rc_cap_reuse(void);
+/* Radio names without "Unlock hidden settings" (and without its tab tables, which would collide with the blob
+   LPZ-Framegen keeps in the RO tail): the names jump at CAP_SITE normally goes to the payload names cave 2
+   (rva 0x8F6B880), which holds the tab's string table. When Unlock hidden settings is off or left out, the site
+   still holds the game's original prologue. A 13-byte trampoline at the same rva (free then) runs the original
+   prologue and jumps back into the game's text lookup: every other key behaves as stock, and the capture cave
+   in front of it (below) still gets key 0xFD094486; the icon hook calls it as its NAMES target as before. */
+#define RC_NAMES_CAVE 0x8F6B880u
+#define RC_NAMES_NEXT 0x1F6B348u
+static const uint8_t RC_NAMES_ORIG[8] = { 0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56 };
+static int rc_names_trampoline(void) {
+    uint8_t cur[16], t[16] = { 0 };
+    if (phys_rw(g_base + RC_NAMES_CAVE, cur, sizeof cur, 0)) { lg("Radio: names trampoline area unreadable: name capture skipped"); return -1; }
+    memcpy(t, RC_NAMES_ORIG, 8);
+    int32_t rel = (int32_t)(RC_NAMES_NEXT - (RC_NAMES_CAVE + 13u));
+    t[8] = 0xe9; memcpy(t + 9, &rel, 4);
+    for (int i = 0; i < 16; i++) if (cur[i] && (i >= 13 || cur[i] != t[i])) { lg("Radio: names trampoline area 0x%x not free: name capture skipped", RC_NAMES_CAVE); return -1; }
+    if (phys_rw(g_base + RC_NAMES_CAVE, t, 16, 1) || phys_rw(g_base + CAP_SITE, (void *)CAP_SITE_PAY, 8, 1)) {
+        lg("Radio: names trampoline write failed"); phys_rw(g_base + RC_NAMES_CAVE, (void *)RC_NAMES_ORIG, 8, 1); return -1;
+    }
+    lg("Radio: names trampoline in (rva 0x%x: original text lookup for other keys, key fd094486 captured)", RC_NAMES_CAVE);
+    return 0;
+}
 static void rc_cap_install(void) {
     uint8_t site[8], cave[179], cur[179];
     if (rc_cap_reuse()) return;
     hexb(CAP_HEX, cave, sizeof cave);
-    if (phys_rw(g_base + CAP_SITE, site, 8, 0) || memcmp(site, CAP_SITE_PAY, 8)) { lg("Radio: names site is not the payload names jump: name capture skipped"); return; }
+    if (phys_rw(g_base + CAP_SITE, site, 8, 0)) { lg("Radio: names site unreadable: name capture skipped"); return; }
+    if (!memcmp(site, RC_NAMES_ORIG, 8) && !rc_names_trampoline()) memcpy(site, CAP_SITE_PAY, 8);
+    if (memcmp(site, CAP_SITE_PAY, 8)) { lg("Radio: names site is not the payload names jump: name capture skipped"); return; }
     if (phys_rw(g_base + CAP_CAVE, cur, sizeof cur, 0)) { lg("Radio: capture cave area unreadable: name capture skipped"); return; }
     for (size_t i = 0; i < sizeof cur; i++) if (cur[i] && cur[i] != cave[i]) { lg("Radio: capture cave area 0x%x not free: name capture skipped", CAP_CAVE); return; }
     static const uint8_t z[0x80];
@@ -1802,6 +1827,9 @@ static uint32_t g_pad_last;
 static uint32_t g_rw_cb;                      /* registration id of the radio wheel's callback while it is open; 0 = closed */
 static int g_rw_seen;                         /* the wheel was open at a poll since ri_watch_leave last looked */
 static int64_t g_rw_mm_since;                 /* Custom highlighted, radio tuned elsewhere: since when (0 = not now) */
+static uint64_t g_rw_custom_veh, g_rw_custom_cur;   /* passenger seat (stall log): vehicle in which the open wheel last
+                                                 showed Custom highlighted with the radio on and tuned elsewhere for 150 ms,
+                                                 and that +0xF68; 0 = another entry, the driver's Custom, or not known */
 static int g_rw_note;                         /* log lines written this game: 1 = wheel found, 2 = another script's callback,
                                                  4 = Custom highlighted with the radio tuned elsewhere (passenger) */
 static uint32_t cb_function(uint32_t h) {     /* the script function a callback's handle runs; 0 = none / not read */
@@ -1845,16 +1873,20 @@ static int wheel_on_custom(int need_tuned) {   /* need_tuned: [radio+0xF68] must
     g_rw_seen = 1;
     int hl = wheel_custom_entry();            /* every poll while open: it follows the wheel's events */
     if (rc_rd(ro + 0xF68, &cur, 8) || rc_rd(ro + 0xF90, &em, 8) || rc_rd(ro + 0x1008, &on, 1)) return 0;
+    if (!hl) g_rw_custom_veh = 0;
     if (!hl || on != 1 || !em) { g_rw_mm_since = 0; return 0; }
-    /* the passenger-seat note: only when the mismatch holds for 150 ms, so a driver scrolling past Custom (the wheel
-       retunes a moment after the highlight moves) does not use up the once-per-game line */
-    if (cur == g_ri_st) g_rw_mm_since = 0;
+    /* the passenger seat: only when the mismatch holds for 150 ms, so a driver scrolling past Custom (the wheel retunes
+       a moment after the highlight moves) does not use up the once-per-game line or count as a passenger */
+    if (cur == g_ri_st) { g_rw_mm_since = 0; g_rw_custom_veh = 0; }
     else if (!g_rw_mm_since) g_rw_mm_since = now_ms();
-    else if (now_ms() - g_rw_mm_since >= 150 && !(g_rw_note & 4)) {
-        uint64_t veh = 0; rc_rd(ro + 0xF98, &veh, 8);
-        g_rw_note |= 4;
-        lg("Radio: wheel on Custom with the radio tuned to %llx for 150 ms (vehicle %llx; passenger seat?): R2 / L2 still skip",
-           (unsigned long long)cur, (unsigned long long)veh);
+    else if (now_ms() - g_rw_mm_since >= 150) {
+        if (rc_rd(ro + 0xF98, &g_rw_custom_veh, 8)) g_rw_custom_veh = 0;
+        g_rw_custom_cur = cur;
+        if (!(g_rw_note & 4)) {
+            g_rw_note |= 4;
+            lg("Radio: wheel on Custom with the radio tuned to %llx for 150 ms (vehicle %llx; passenger seat?): R2 / L2 still skip",
+               (unsigned long long)cur, (unsigned long long)g_rw_custom_veh);
+        }
     }
     return !need_tuned || cur == g_ri_st;
 }
@@ -1933,7 +1965,7 @@ static void rc_pad(void) {
    index 40) unlocked onto the wheel (asset +0x1 flags &= ~0x30, asset +0xC order = last, radio +0x978 = 1 list changed);
    target = its sound id (station +0x8, 52 live). No radiocustom clone in this mode. */
 #include "ri_cave.h"
-#define RI_CAVE  0xE802800u     /* own memory block (was 0x8F6B9A0) */
+#define RI_CAVE  0xE8024C0u     /* own memory block (was 0xE802800; grew past 0x400 B with headroom scaling) */
 #define RI_ST    0xE7C6E00u
 #define RI_BLANK_ST 0xE7C6E78u   /* station word of the blank and stay caves (ri_song keeps it) */
 #define RI_VT    0xA395598u
@@ -3080,6 +3112,36 @@ static void ri_watch_leave(void) {
     }
     g_lw_prev = cur; g_lw_prev_veh = veh; g_lw_prev_open = open;
 }
+/* Stall log, every 250 ms (issue #12: "the next song does not start..."). radio_stall.h decides; here the game's
+   state is read. The cave's counters say which side stopped: no Custom player call at all (hits still) = the game
+   renders no Custom audio; calls that find the ring dry (under rising, frames still) = the player sends nothing. */
+static struct rs_state g_sw;                  /* per game */
+static void ri_watch_stall(void) {
+    uint64_t ro = 0, cur = 0, veh = 0, em = 0; uint8_t on = 0, tf[2] = {0}; uint32_t c[7] = {0}, pos[2] = {0};
+    if (!g_ri_st || rc_rd(g_base + 0xDCEC6C0u, &ro, 8) || !ro || rc_rd(ro + 0xF68, &cur, 8) || rc_rd(ro + 0x1008, &on, 1) ||
+        rc_rd(ro + 0xF98, &veh, 8) || rc_rd(ro + 0xF90, &em, 8) || rc_rd(g_base + RVA_TIMEFLAGS, tf, 2) ||
+        phys_rw(g_base + RI_ST + 0x30, c, sizeof c, 0) || phys_rw(g_base + RI_ST + 0x10, pos, sizeof pos, 0)) return;
+    struct rs_poll p = { veh, on == 1 && em && !tf[1], veh && (cur == g_ri_st || (veh == g_rw_custom_veh && cur == g_rw_custom_cur)), c[1], c[2], c[6], now_ms() };
+    int64_t start = g_sw.t; int kind = 0;
+    switch (rs_step(&g_sw, &p, &kind)) {
+    case RS_START:
+        lg("Radio inject: Custom silent for 1 s after it played in this vehicle: %s (vehicle %llx%s, emitter %llx, queued %u "
+           "frames, calls %u hits %u under %u blocks %u, %u stalls this game)", kind == 1 ? "the game renders no Custom audio" :
+           "the player sends no music", (unsigned long long)veh, cur == g_ri_st ? "" : ", passenger", (unsigned long long)em,
+           pos[0] - pos[1], c[0], c[1], c[2], c[6], g_sw.n);
+        break;
+    case RS_BACK: lg("Radio inject: Custom audio back after %lld ms (playing again)", (long long)(p.now - start)); break;
+    case RS_GONE: lg("Radio inject: Custom audio back after %lld ms (radio off, tuned away, paused or out of the vehicle)", (long long)(p.now - start)); break;
+    }
+}
+static uint32_t g_ri_hr;
+static void ri_watch_level(void) {
+    uint32_t b = 0; float h;
+    if (phys_rw(g_base + RI_ST + 0x24, &b, 4, 0) || b == g_ri_hr) return;
+    g_ri_hr = b; memcpy(&h, &b, 4);
+    if (h >= -8.0f && h <= 8.0f) lg("Radio inject: Custom on a game track with headroom %.2f dB (game gain %.2f dB): our music scaled to cancel it", (double)h, (double)(0.0f - h));
+    else lg("Radio inject: Custom on a game track with headroom bits %08x (outside -8..+8 dB): our music not changed", b);
+}
 /* every 250 ms while the Custom radio is set up; 1 = inject test active (D3 is not used then) */
 static int ri_tick(void) {
     if (!g_ri) ri_install();
@@ -3098,6 +3160,8 @@ static int ri_tick(void) {
     }
     ri_keep_playable();
     ri_watch_leave();
+    ri_watch_stall();
+    ri_watch_level();
     {   static int64_t next;
         if (now_ms() >= next) {
             next = now_ms() + 60000;
@@ -3708,7 +3772,7 @@ static void game_loop(pid_t pid, uint64_t base, const struct pgroup *fovg) {
     int64_t cave_at = 0;
     g_pid = pid; g_base = base; g_game = 1; g_cave = 0; g_mem_t = g_mem_p = 0; g_own_last = 0xffffffffu; memset(g_tog_last, 0xff, sizeof g_tog_last); g_uw_last = -1; g_mb_on = -1; g_mb_saved = 0; g_hz_state = 0; g_hz_nre = 0; g_pad_state = 0; g_hz_arms = 0; g_rows_reset = 0; g_wx_last = 0; g_td_last = 0; g_sn_last = 0; g_fc_init = 0; g_gy_init = 0;
     g_gyr_last = -1; g_fpfov_last = -1; g_rv_last = -1;   /* new game: the rows start empty, put the saved values back */
-    g_rc_state = 0; g_rc_stable = 0; g_rc_obj = 0; g_rc_play = 0; g_rc_cap = 0; g_ri = 0; g_ri_target = 0xFFFF; g_ri_st = 0; g_ri_tries = 0; g_ri_fail_obj = 0; g_ri_fail_count = 0; g_ri_fail_wheel = 0; g_lw_prev = 0; g_lw_prev_veh = 0; g_lw_prev_open = 0; g_lw_n = 0; g_lw_logged = 0; g_kl_logged = 0; g_kl_fixes = 0; g_kl_other_wheel = 0; g_kp_logged = 0; g_kp_repairs = 0; g_rw_seen = 0; g_rw_mm_since = 0; g_rw_cb = 0; g_rw_note = 0; g_rw_entry = -1; g_ri_blank = 0; g_ri_stay = 0; g_lbl_obj = 0; g_lbl_orig = 0; g_lbl_last[0] = 0; g_lbl_pre = 0; g_lbl_on = 0; g_lbl_good = 0; g_lbl_lost = 0; g_lbl_rearms = 0; g_lbl_bad = 0; g_lbl_blips = 0; g_lbl_calls = 0; g_lbl_rearm_t = 0; g_lbl_live_t = 0; g_lbl_ran_t = 0; g_lbl_seen_t = 0; g_ic = 0; g_ic_tex = 0; g_ic_orig = 0; g_ic_slot = 0; g_ic_img = 0; g_ri_iconkey = 0; g_ip = 0; g_fic_n = 1; g_fic_i = 0; g_fold = 0; g_ip_pinned = 0; memset(g_fic_tex, 0, sizeof g_fic_tex); memset(g_fic_img, 0, sizeof g_fic_img); memset(g_fic_ui, 0, sizeof g_fic_ui);
+    g_rc_state = 0; g_rc_stable = 0; g_rc_obj = 0; g_rc_play = 0; g_rc_cap = 0; g_ri = 0; g_ri_target = 0xFFFF; g_ri_st = 0; g_ri_tries = 0; g_ri_fail_obj = 0; g_ri_fail_count = 0; g_ri_fail_wheel = 0; g_lw_prev = 0; g_lw_prev_veh = 0; g_lw_prev_open = 0; g_lw_n = 0; g_lw_logged = 0; g_kl_logged = 0; g_kl_fixes = 0; g_kl_other_wheel = 0; g_kp_logged = 0; g_kp_repairs = 0; g_rw_seen = 0; g_rw_mm_since = 0; g_rw_cb = 0; g_rw_note = 0; g_rw_custom_veh = 0; g_rw_custom_cur = 0; memset(&g_sw, 0, sizeof g_sw); g_ri_hr = 0; g_rw_entry = -1; g_ri_blank = 0; g_ri_stay = 0; g_lbl_obj = 0; g_lbl_orig = 0; g_lbl_last[0] = 0; g_lbl_pre = 0; g_lbl_on = 0; g_lbl_good = 0; g_lbl_lost = 0; g_lbl_rearms = 0; g_lbl_bad = 0; g_lbl_blips = 0; g_lbl_calls = 0; g_lbl_rearm_t = 0; g_lbl_live_t = 0; g_lbl_ran_t = 0; g_lbl_seen_t = 0; g_ic = 0; g_ic_tex = 0; g_ic_orig = 0; g_ic_slot = 0; g_ic_img = 0; g_ri_iconkey = 0; g_ip = 0; g_fic_n = 1; g_fic_i = 0; g_fold = 0; g_ip_pinned = 0; memset(g_fic_tex, 0, sizeof g_fic_tex); memset(g_fic_img, 0, sizeof g_fic_img); memset(g_fic_ui, 0, sizeof g_fic_ui);
     g_fic_loaded = 0; memset(g_fic_name, 0, sizeof g_fic_name);   /* names from this game's folders.txt only */
     g_ic_wait = 0; g_ic_retries = 0;
     lv_reset(); memset(g_rbm, 0, sizeof g_rbm); g_rbm_dirty = 1; g_lv_mute = 0xFFFF; g_lv_blankhop = 0;
