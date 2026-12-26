@@ -11,6 +11,20 @@ leaves out a few features (see "Changes from VI-Patch 1.9.5"), and builds every 
 **Game version: GTA VI `PPSA38500` version 01.002.001 only.** Every patch checks the game's original bytes before it
 writes anything; on any other version the patches are skipped and the log says so.
 
+## Fork changes (branch `local`)
+
+Changes in this fork on top of [lowbit/leonida-enhanced-edition](https://github.com/lowbit/leonida-enhanced-edition) 1.1.0 (commit `9b79723`):
+
+- **Custom radio names and covers without Unlock hidden settings.** When `Unlock hidden settings` is off or skipped (for example alongside LPZ-Framegen, which occupies the RO tail where the tab tables go), `rc_names_trampoline` installs a 13-byte trampoline at `0x8F6B880` that runs the original text-lookup prologue and returns to `0x1F6B348`. Key `0xFD094486` still reaches the capture cave, while every other key uses stock behavior.
+- **Headroom scaling in Custom radio (`src/radioinject/ri.c`).** Reads each game wave player's headroom (`wp + 0xEC`, in dB) and scales output samples by `10^(h/20)` (clamped to `-8..+8 dB`, otherwise `1`). The cave grew past `0x400` bytes and moved from `0xE802800` to `0xE8024C0` (updated in `src/radioinject/link.ld`, `src/vipatch.c`, and `src/caves.map`). Also skips the sentinel sound id `0xFFFF` and records the active headroom in `RS.hr` (`RI_STATE + 0x24`), logged by `ri_watch_level`.
+- **Custom radio stall logging (`src/radio_stall.h`).** Polls every 250 ms while in a vehicle with the radio on and an emitter present, and logs when audio stops for 1 second after having played. Reports whether the game stopped calling the Custom player or the ring ran dry, and handles passenger-seat cases where the wheel stays on Custom for 150 ms while `+0xF68` points elsewhere.
+- **Playlist, UTF-8, and broadcast fixes (`src/radio/player/playlist.h`, `vi_radio.c`, `src/radio/game_data.h`).**
+  - Keeps each track's folder index attached through sorting and shuffling (`struct radio_track`) instead of inferring it from the parent directory name (which broke when an album folder was named `radio`).
+  - Uses `lstat` during scanning so symlinks and non-regular files are skipped, checks `strdup` failure, and uses a static order array for folder playlists.
+  - Centralizes UTF-8-safe truncation and markup escaping (`~` to `-`, `|` to `/` in station names) in `radio_text` and `radio_title`.
+  - Updates `radio_jump` for live broadcast so it measures only the currently playing file and skips unmeasured tracks instead of stalling the player while scanning every file. Records a track's duration when playback reaches the end.
+  - Moves shared game offsets (`RADIO_PED`, `RADIO_OBJECT`, `RADIO_CLONE`, `RADIO_SONG`, `RADIO_STATE`) into `src/radio/game_data.h`.
+
 ## Install
 
 Use [PS5 Payload Manager](https://github.com/itsPLK/ps5-payload-manager) by itsPLK (the Y2JB autoloader bundles it):
